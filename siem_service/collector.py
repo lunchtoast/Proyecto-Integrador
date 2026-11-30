@@ -1,7 +1,5 @@
 import os
 import re
-import time
-import json
 import socket
 import sqlite3
 import threading
@@ -9,274 +7,252 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 from flask import Flask, jsonify, render_template_string
 
-UDP_HOST = "0.0.0.0"
-UDP_PORT = 5514
-DB_PATH = "/app/logs/siem_events.db"
-# Patrones Regex para sanitización en ingesta de datos o sea prevención de fugas de info en logs
-PII_PATTERNS = [
-    (re.compile(r"\b[A-Z]{4}\d{6}[HM][A-Z]{5}[0-9A-Z]\d\b"), "[CURP_REDACTED]"),
-    (re.compile(r"\b[A-Z&Ñ]{3,4}\d{6}[A-Z0-9]{3}\b"), "[RFC_REDACTED]"),
-    (re.compile(r"\b(?:\d[ -]*?){13,18}\b"), "[ACCOUNT_CARD_REDACTED]"),
-    (re.compile(r"(?i)(password|passwd|secret|token_secreto|pepper)\s*[:=]\s*[^\s,;\"']+"), r"\1=[SECRET_REDACTED]"),
-    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[EMAIL_REDACTED]"),
+app = Flask(__name__)
+
+RUTA_BD = "/app/data/siem_auditoria.db"
+PUERTO_UDP = int(os.getenv("SIEM_PORT", "5514"))
+PUERTO_WEB = int(os.getenv("SIEM_WEB_PORT", "5001"))
+
+# Parametros de correlacion temporal, o sea las reglas de correlacion
+VENTANA_FUERZA_BRUTA_SEG = 60
+UMBRAL_FUERZA_BRUTA = 5
+
+VENTANA_EXFILTRACION_SEG = 30
+UMBRAL_CONSULTA_EXPEDIENTES = 4
+
+intentos_fallidos = defaultdict(deque)
+consultas_expedientes = defaultdict(deque)
+bloqueo_memoria = threading.Lock()
+
+PATRONES_PII = [
+    (re.compile(r"\b[A-Z]{4}\d{6}[HM][A-Z]{5}[0-9A-Z]\d\b", re.IGNORECASE), "[CURP-REDACTED]"),
+    (re.compile(r"\b[A-Z&Ñ]{3,4}\d{6}[0-9A-Z]{3}\b", re.IGNORECASE), "[RFC-REDACTED]"),
+    (re.compile(r"\b(?:\d[ -]*?){13,18}\b"), "[CARD-REDACTED]"),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[EMAIL-REDACTED]"),
 ]
 
-# Parser estándar Syslog RFC 5424: <PRI>VERSION TIMESTAMP HOSTNAME APP-NAME PROCID MSGID [SD] MSG
-RFC5424_REGEX = re.compile(
-    r"^<(?P<pri>\d{1,3})>(?P<version>\d+)\s+"
-    r"(?P<timestamp>\S+)\s+"
-    r"(?P<hostname>\S+)\s+"
-    r"(?P<app_name>\S+)\s+"
-    r"(?P<procid>\S+)\s+"
-    r"(?P<msgid>\S+)\s+"
-    r"(?P<sd>-|\[.*?\])\s*"
-    r"(?P<msg>.*)$"
-)
+
+# funcion que elimina o enmascara identificadores personales antes de almacenarlos en los logs
+def sanitizar_pii(texto: str) -> str:
+    resultado = texto
+    for patron, reemplazo in PATRONES_PII:
+        resultado = patron.sub(reemplazo, resultado)
+    return resultado
 
 
-# Estructuras en memoria para correlación temporal (ventanas deslizantes)
-lock = threading.Lock()
-failed_logins = defaultdict(deque)      # actor/ip -> timestamps
-record_queries = defaultdict(deque)     # usuario -> timestamps
-
-BRUTE_FORCE_THRESHOLD = 5               # 5 intentos fallidos
-BRUTE_FORCE_WINDOW_SEC = 60             # en 60 segundos
-MASS_QUERY_THRESHOLD = 10               # 10 consultas de expedientes
-MASS_QUERY_WINDOW_SEC = 30              # en 30 segundos
+# para abrir una conexion en la base de datos sqlite del SIEM
+def obtener_conexion_bd():
+    os.makedirs(os.path.dirname(RUTA_BD), exist_ok=True)
+    return sqlite3.connect(RUTA_BD)
 
 
-def init_db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS syslog_events (
+# para inicializar las tablas de eventos Syslog y alertas de seguridad
+def inicializar_bd():
+    conexion = obtener_conexion_bd()
+    conexion.execute("""
+        CREATE TABLE IF NOT EXISTS eventos_syslog (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            received_at TEXT NOT NULL,
-            severity INTEGER,
-            facility INTEGER,
-            timestamp_rfc5424 TEXT,
-            hostname TEXT,
-            app_name TEXT,
-            msgid TEXT,
-            structured_data TEXT,
-            sanitized_message TEXT NOT NULL
+            recibido_en TEXT NOT NULL,
+            origen_ip TEXT NOT NULL,
+            severidad INTEGER NOT NULL,
+            id_mensaje TEXT NOT NULL,
+            mensaje_sanitizado TEXT NOT NULL
         )
     """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS security_alerts (
+    conexion.execute("""
+        CREATE TABLE IF NOT EXISTS alertas_seguridad (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            rule_id TEXT NOT NULL,
-            severity TEXT NOT NULL,
-            actor TEXT NOT NULL,
-            description TEXT NOT NULL
+            generada_en TEXT NOT NULL,
+            tipo_alerta TEXT NOT NULL,
+            severidad TEXT NOT NULL,
+            origen TEXT NOT NULL,
+            descripcion TEXT NOT NULL
         )
     """)
-    conn.commit()
-    conn.close()
+    conexion.commit()
+    conexion.close()
 
 
-def sanitize_text(raw_text: str) -> str:
-    cleaned = raw_text
-    for pattern, replacement in PII_PATTERNS:
-        cleaned = pattern.sub(replacement, cleaned)
-    return cleaned
-
-def parse_rfc5424(raw_message: str) -> dict:
-    match = RFC5424_REGEX.match(raw_message.strip())
-    if not match:
-        return {
-            "facility": 1,
-            "severity": 6,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "hostname": "unknown",
-            "app_name": "unstructured",
-            "msgid": "RAW",
-            "sd": "-",
-            "msg": raw_message.strip(),
-        }
-    data = match.groupdict()
-    pri = int(data["pri"])
-    data["facility"] = pri // 8
-    data["severity"] = pri % 8
-    return data
-
-def extract_actor(sd: str, msg: str) -> str:
-    actor_match = re.search(r'(?:user|actor|ip)="?([^"\s\]]+)"?', f"{sd} {msg}")
-    return actor_match.group(1) if actor_match else "desconocido"
-
-def save_alert(rule_id: str, severity: str, actor: str, description: str):
-    now_iso = datetime.now(timezone.utc).isoformat()
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute(
-        "INSERT INTO security_alerts (created_at, rule_id, severity, actor, description) VALUES (?, ?, ?, ?, ?)",
-        (now_iso, rule_id, severity, actor, description),
+# Registrar una alerta de seguridad en sqlite e imprimirla en consola
+def registrar_alerta(tipo_alerta: str, severidad: str, origen: str, descripcion: str):
+    ahora = datetime.now(timezone.utc).isoformat()
+    conexion = obtener_conexion_bd()
+    conexion.execute(
+        "INSERT INTO alertas_seguridad (generada_en, tipo_alerta, severidad, origen, descripcion) VALUES (?, ?, ?, ?, ?)",
+        (ahora, tipo_alerta, severidad, origen, descripcion),
     )
-    conn.commit()
-    conn.close()
-    print(f"[ALERTA SIEM][{severity}] {rule_id} | Actor: {actor} | {description}")
+    conexion.commit()
+    conexion.close()
+    print(f"[SIEM-ALERTA][{severidad}] {tipo_alerta} desde {origen}: {descripcion}", flush=True)
 
 
+# funcion que analiza cada evento recibido en busca de fuerza bruta, exfiltracion o manipulacion
+def evaluar_reglas_deteccion(origen_ip: str, id_mensaje: str, mensaje: str):
+    ahora_ts = datetime.now(timezone.utc).timestamp()
 
-# Modulo c3 de reglas de correlación
-def evaluate_correlation(msgid: str, sd: str, msg: str):
-    now = time.time()
-    actor = extract_actor(sd, msg)
-
-    with lock:
-        # Regla 1 detección de fuerza bruta en autenticación
-        if msgid == "AUTH_FAIL":
-            dq = failed_logins[actor]
-            dq.append(now)
-            while dq and (now - dq[0]) > BRUTE_FORCE_WINDOW_SEC:
-                dq.popleft()
-            if len(dq) >= BRUTE_FORCE_THRESHOLD:
-                save_alert(
-                    "RULE-001-BRUTE-FORCE",
-                    "CRITICAL",
-                    actor,
-                    f"Detectados {len(dq)} intentos fallidos de inicio de sesion en menos de {BRUTE_FORCE_WINDOW_SEC}s.",
+    # Regla 1: correlacion de fuerza bruta (>= 5 fallos de login en <= 60s)
+    if "LOGIN_FAIL" in id_mensaje or "AUTH_FAIL" in id_mensaje:
+        with bloqueo_memoria:
+            cola = intentos_fallidos[origen_ip]
+            cola.append(ahora_ts)
+            while cola and (ahora_ts - cola[0]) > VENTANA_FUERZA_BRUTA_SEG:
+                cola.popleft()
+            if len(cola) >= UMBRAL_FUERZA_BRUTA:
+                registrar_alerta(
+                    "FUERZA_BRUTA_DETECTADA",
+                    "ALTA",
+                    origen_ip,
+                    f"Correlacion temporal: {len(cola)} intentos fallidos de autenticacion en menos de {VENTANA_FUERZA_BRUTA_SEG}s.",
                 )
-                dq.clear()
+                cola.clear()
 
-        # Regla 2 deteccion de consultas masivas
-        elif msgid == "RECORD_ACCESS":
-            dq = record_queries[actor]
-            dq.append(now)
-            while dq and (now - dq[0]) > MASS_QUERY_WINDOW_SEC:
-                dq.popleft()
-            if len(dq) >= MASS_QUERY_THRESHOLD:
-                save_alert(
-                    "RULE-002-MASS-QUERY",
-                    "HIGH",
-                    actor,
-                    f"Exfiltracion potencial: {len(dq)} consultas de expedientes financieros en {MASS_QUERY_WINDOW_SEC}s.",
+    # Regla 2: correlacion de exfiltracion masiva (>= 4 consultas de expedientes PII en <= 30s)
+    if "PII_DETOKENIZED" in id_mensaje or "EXPEDIENTE_CONSULTADO" in id_mensaje:
+        with bloqueo_memoria:
+            cola_pii = consultas_expedientes[origen_ip]
+            cola_pii.append(ahora_ts)
+            while cola_pii and (ahora_ts - cola_pii[0]) > VENTANA_EXFILTRACION_SEG:
+                cola_pii.popleft()
+            if len(cola_pii) >= UMBRAL_CONSULTA_EXPEDIENTES:
+                registrar_alerta(
+                    "EXFILTRACION_MASIVA_EXPEDIENTES",
+                    "CRITICA",
+                    origen_ip,
+                    f"Correlacion temporal: {len(cola_pii)} expedientes PII destokenizados en menos de {VENTANA_EXFILTRACION_SEG}s.",
                 )
-                dq.clear()
+                cola_pii.clear()
+
+    # Regla 3 acceso no autorizado directo a boveda o alteracion de auditoria
+    if "VAULT_AUTH_FAIL" in id_mensaje or "AUDIT_TAMPER" in id_mensaje:
+        registrar_alerta(
+            "INTENTO_ACCESO_BOVEDA_O_MANIPULACION",
+            "CRITICA",
+            origen_ip,
+            f"Evento critico ({id_mensaje}): {mensaje}",
+        )
 
 
-def udp_syslog_server():
+# funcion que extrae la severidad, el id de mensaje y el cuerpo de una trama Syslog RFC 5424
+def analizar_trama_syslog(trama_bruta: str):
+    partes = trama_bruta.split(" ", 7)
+    severidad = 6
+    id_mensaje = "GENERAL"
+    cuerpo = trama_bruta
+
+    if len(partes) >= 7 and partes[0].startswith("<") and ">" in partes[0]:
+        try:
+            pri = int(partes[0][1:partes[0].index(">")])
+            severidad = pri % 8
+        except ValueError:
+            severidad = 6
+        id_mensaje = partes[5]
+        cuerpo = partes[7] if len(partes) == 8 else ""
+
+    return severidad, id_mensaje, cuerpo
+
+
+# es un hilo servidor UDP que escucha tramas Syslog en el puerto 5514
+def iniciar_receptor_udp():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind((UDP_HOST, UDP_PORT))
-    print(f"[SIEM] Escuchando Syslog RFC 5424 en UDP {UDP_HOST}:{UDP_PORT}...")
+    sock.bind(("0.0.0.0", PUERTO_UDP))
+    print(f"[SIEM] Colector Syslog UDP escuchando en 0.0.0.0:{PUERTO_UDP}", flush=True)
 
     while True:
-        data, _ = sock.recvfrom(8192)
-        raw_msg = data.decode("utf-8", errors="replace")
-        # sanitización Regex antes de cualquier almacenamiento
-        safe_raw = sanitize_text(raw_msg)
-        parsed = parse_rfc5424(safe_raw)
+        datos, direccion = sock.recvfrom(4096)
+        origen_ip = direccion[0]
+        trama_texto = datos.decode("utf-8", errors="replace").strip()
+        severidad, id_mensaje, cuerpo = analizar_trama_syslog(trama_texto)
+        mensaje_limpio = sanitizar_pii(cuerpo)
+        ahora = datetime.now(timezone.utc).isoformat()
 
-        now_iso = datetime.now(timezone.utc).isoformat()
-        conn = sqlite3.connect(DB_PATH)
-        c = conn.cursor()
-        c.execute(
-            """
-            INSERT INTO syslog_events
-            (received_at, severity, facility, timestamp_rfc5424, hostname, app_name, msgid, structured_data, sanitized_message)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                now_iso,
-                parsed["severity"],
-                parsed["facility"],
-                parsed["timestamp"],
-                parsed["hostname"],
-                parsed["app_name"],
-                parsed["msgid"],
-                parsed["sd"],
-                parsed["msg"],
-            ),
+        conexion = obtener_conexion_bd()
+        conexion.execute(
+            "INSERT INTO eventos_syslog (recibido_en, origen_ip, severidad, id_mensaje, mensaje_sanitizado) VALUES (?, ?, ?, ?, ?)",
+            (ahora, origen_ip, severidad, id_mensaje, mensaje_limpio),
         )
-        conn.commit()
-        conn.close()
+        conexion.commit()
+        conexion.close()
 
-        # evaluación de reglas de correlación temporal
-        evaluate_correlation(parsed["msgid"], parsed["sd"], parsed["msg"])
+        print(f"[SIEM-LOG][sev={severidad}][{id_mensaje}] {mensaje_limpio}", flush=True)
+        evaluar_reglas_deteccion(origen_ip, id_mensaje, mensaje_limpio)
 
 
+@app.route("/health", methods=["GET"])
+def verificar_salud():
+    return jsonify({"status": "ok", "service": "siem_service"})
 
-DASHBOARD_HTML = """
-<!doctype html>
-<html lang="es">
-<head>
-  <meta charset="utf-8">
-  <title>SIEM Central - Portal Financiero</title>
-  <meta http-equiv="refresh" content="5">
-  <style>
-    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 24px; }
-    h1, h2 { color: #38bdf8; }
-    table { width: 100%; border-collapse: collapse; margin-bottom: 28px; font-size: 0.9rem; }
-    th, td { border: 1px solid #334155; padding: 8px 10px; text-align: left; }
-    th { background: #1e293b; }
-    .CRITICAL { color: #f87171; font-weight: bold; }
-    .HIGH { color: #fb923c; font-weight: bold; }
-    code { background: #1e293b; padding: 2px 6px; border-radius: 4px; }
-  </style>
-</head>
-<body>
-  <h1>SIEM &amp; Auditoría Syslog RFC 5424</h1>
-  <p>Actualización automática cada 5s | Sanitización Regex activa en ingesta</p>
 
-  <h2>Alertas de Correlación Activas ({{ alerts|length }})</h2>
-  <table>
-    <thead><tr><th>Fecha (UTC)</th><th>Regla</th><th>Severidad</th><th>Actor</th><th>Descripción</th></tr></thead>
-    <tbody>
-      {% for a in alerts %}
-      <tr>
-        <td>{{ a[1] }}</td><td><code>{{ a[2] }}</code></td>
-        <td class="{{ a[3] }}">{{ a[3] }}</td><td>{{ a[4] }}</td><td>{{ a[5] }}</td>
-      </tr>
-      {% else %}
-      <tr><td colspan="5">Sin alertas disparadas hasta el momento.</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
-
-  <h2>Últimos Eventos Syslog Sanitizados ({{ events|length }})</h2>
-  <table>
-    <thead><tr><th>Recibido (UTC)</th><th>App</th><th>MSGID</th><th>Sev</th><th>Structured Data</th><th>Mensaje Sanitizado</th></tr></thead>
-    <tbody>
-      {% for e in events %}
-      <tr>
-        <td>{{ e[1] }}</td><td>{{ e[6] }}</td><td><code>{{ e[7] }}</code></td>
-        <td>{{ e[2] }}</td><td><code>{{ e[8] }}</code></td><td>{{ e[9] }}</td>
-      </tr>
-      {% else %}
-      <tr><td colspan="6">Esperando tramas Syslog RFC 5424...</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
-</body>
-</html>
-"""
-
+@app.route("/api/siem/alerts", methods=["GET"])
+def listar_alertas():
+    conexion = obtener_conexion_bd()
+    filas = conexion.execute(
+        "SELECT id, generada_en, tipo_alerta, severidad, origen, descripcion FROM alertas_seguridad ORDER BY id DESC LIMIT 50"
+    ).fetchall()
+    conexion.close()
+    alertas = [
+        {
+            "id": f[0],
+            "generada_en": f[1],
+            "tipo_alerta": f[2],
+            "severidad": f[3],
+            "origen": f[4],
+            "descripcion": f[5],
+        }
+        for f in filas
+    ]
+    return jsonify({"alerts": alertas})
 
 
 @app.route("/")
-def dashboard():
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    alerts = c.execute("SELECT * FROM security_alerts ORDER BY id DESC LIMIT 20").fetchall()
-    events = c.execute("SELECT * FROM syslog_events ORDER BY id DESC LIMIT 30").fetchall()
-    conn.close()
-    return render_template_string(DASHBOARD_HTML, alerts=alerts, events=events)
+def panel_siem():
+    conexion = obtener_conexion_bd()
+    eventos = conexion.execute(
+        "SELECT recibido_en, origen_ip, severidad, id_mensaje, mensaje_sanitizado FROM eventos_syslog ORDER BY id DESC LIMIT 25"
+    ).fetchall()
+    alertas = conexion.execute(
+        "SELECT generada_en, tipo_alerta, severidad, origen, descripcion FROM alertas_seguridad ORDER BY id DESC LIMIT 15"
+    ).fetchall()
+    conexion.close()
 
-
-@app.route("/api/telemetry")
-def api_telemetry():
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    alerts = c.execute("SELECT id, created_at, rule_id, severity, actor, description FROM security_alerts ORDER BY id DESC LIMIT 20").fetchall()
-    events = c.execute("SELECT id, received_at, app_name, msgid, structured_data, sanitized_message FROM syslog_events ORDER BY id DESC LIMIT 30").fetchall()
-    conn.close()
-    return jsonify({"alerts": alerts, "events": events})
+    plantilla = """
+    <!doctype html>
+    <html lang="es">
+    <head>
+        <meta charset="utf-8">
+        <title>Mini-SIEM | Auditoria de Seguridad</title>
+        <style>
+            body { font-family: system-ui, sans-serif; background: #faf9f6; color: #222; margin: 2rem; }
+            h1, h2 { color: #7a5c1e; border-bottom: 1px solid #e5d8b0; padding-bottom: 0.3rem; }
+            table { width: 100%; border-collapse: collapse; margin-bottom: 2rem; background: #fff; }
+            th, td { border: 1px solid #e5d8b0; padding: 0.6rem; text-align: left; font-size: 0.9rem; }
+            th { background: #f5eedc; }
+            .critica { color: #a61b1b; font-weight: bold; }
+        </style>
+    </head>
+    <body>
+        <h1>Mini-SIEM — Registro Inmutable y Deteccion de Amenazas</h1>
+        <h2>Alertas Activas</h2>
+        <table>
+            <tr><th>Fecha UTC</th><th>Tipo</th><th>Severidad</th><th>Origen</th><th>Descripcion</th></tr>
+            {% for a in alertas %}
+            <tr><td>{{ a[0] }}</td><td>{{ a[1] }}</td><td class="critica">{{ a[2] }}</td><td>{{ a[3] }}</td><td>{{ a[4] }}</td></tr>
+            {% endfor %}
+        </table>
+        <h2>Ultimos Eventos Syslog (PII Sanitizado)</h2>
+        <table>
+            <tr><th>Fecha UTC</th><th>IP Origen</th><th>Sev</th><th>ID Mensaje</th><th>Detalle</th></tr>
+            {% for e in eventos %}
+            <tr><td>{{ e[0] }}</td><td>{{ e[1] }}</td><td>{{ e[2] }}</td><td>{{ e[3] }}</td><td>{{ e[4] }}</td></tr>
+            {% endfor %}
+        </table>
+    </body>
+    </html>
+    """
+    return render_template_string(plantilla, eventos=eventos, alertas=alertas)
 
 
 if __name__ == "__main__":
-    init_db()
-    t = threading.Thread(target=udp_syslog_server, daemon=True)
-    t.start()
-    app.run(host="0.0.0.0", port=5001)
+    inicializar_bd()
+    hilo_udp = threading.Thread(target=iniciar_receptor_udp, daemon=True)
+    hilo_udp.start()
+    app.run(host="0.0.0.0", port=PUERTO_WEB)
