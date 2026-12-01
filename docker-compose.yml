@@ -1,0 +1,80 @@
+services:
+  opa:
+    image: openpolicyagent/opa:latest
+    container_name: pfs_opa
+    command:
+      - "run"
+      - "--server"
+      - "--addr=0.0.0.0:8181"
+      - "/policies/policy.rego"
+    volumes:
+      - ./opa:/policies:ro
+    networks:
+      - red_financiera_privada
+    mem_limit: 128m
+    restart: unless-stopped
+
+  siem_service:
+    build: ./siem_service
+    container_name: pfs_siem
+    environment:
+      - SIEM_PORT=5514
+      - SIEM_WEB_PORT=5001
+    ports:
+      - "5001:5001"
+    volumes:
+      - siem_data:/app/data
+    networks:
+      - red_financiera_privada
+    mem_limit: 256m
+    restart: unless-stopped
+
+  vault_service:
+    build: ./vault_service
+    container_name: pfs_vault
+    environment:
+      - APP_PEPPER=${APP_PEPPER}
+      - VAULT_MASTER_KEY=${VAULT_MASTER_KEY}
+      - VAULT_INTERNAL_TOKEN=${VAULT_INTERNAL_TOKEN}
+      - SIEM_HOST=siem_service
+      - SIEM_PORT=5514
+    volumes:
+      - vault_data:/app/data
+    depends_on:
+      - siem_service
+    networks:
+      - red_financiera_privada
+    mem_limit: 256m
+    restart: unless-stopped
+
+  portal_app:
+    build: ./portal_app
+    container_name: pfs_portal
+    environment:
+      - PORTAL_SECRET_KEY=${FLASK_SECRET_KEY}
+      - OPA_URL=http://opa:8181/v1/data/portal/abac
+      - VAULT_URL=http://vault_service:5002
+      - VAULT_INTERNAL_TOKEN=${VAULT_INTERNAL_TOKEN}
+      - SIEM_HOST=siem_service
+      - SIEM_PORT=5514
+    ports:
+      - "5000:5000"
+    volumes:
+      - portal_data:/app/data
+    depends_on:
+      - opa
+      - vault_service
+      - siem_service
+    networks:
+      - red_financiera_privada
+    mem_limit: 256m
+    restart: unless-stopped
+
+networks:
+  red_financiera_privada:
+    driver: bridge
+
+volumes:
+  siem_data:
+  vault_data:
+  portal_data:

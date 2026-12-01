@@ -486,7 +486,7 @@ def descargar_certificado(cert_id: str, formato: str):
 
     try:
         resp = requests.get(
-            f"{VAULT_URL}/api/vault/certificate/{cert_id}?format={formato}",
+            f"{VAULT_URL}/api/vault/certificates/{cert_id}/{formato}",
             headers={"X-Vault-Token": VAULT_INTERNAL_TOKEN},
             timeout=5,
         )
